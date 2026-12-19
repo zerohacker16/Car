@@ -40,10 +40,33 @@ class CarData(private val ctx: Context) {
         }
     }
 
-    fun float(prop: Int): Float? = try {
-        getFloat?.invoke(mgr, prop, 0) as? Float
-    } catch (t: Throwable) {
-        null
+    /**
+     * Читает свойство. Сначала через getProperty, чтобы узнать статус
+     * (0 — данные есть, 1 — датчик недоступен, 2 — ошибка). Если статус не ноль,
+     * возвращаем null: прошивки в таком случае часто отдают заглушку (0 или 25°).
+     */
+    fun float(prop: Int): Float? {
+        val m = mgr ?: return null
+        try {
+            val v = m.javaClass.getMethod(
+                "getProperty",
+                Class::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            ).invoke(m, java.lang.Float::class.java, prop, 0)
+            if (v != null) {
+                val status = try { v.javaClass.getMethod("getStatus").invoke(v) as Int } catch (t: Throwable) { 0 }
+                if (status != 0) return null
+                val value = v.javaClass.getMethod("getValue").invoke(v)
+                if (value is Float) return value
+                if (value is Number) return value.toFloat()
+            }
+        } catch (t: Throwable) { }
+        return try {
+            getFloat?.invoke(m, prop, 0) as? Float
+        } catch (t: Throwable) {
+            null
+        }
     }
 
     fun disconnect() {

@@ -65,6 +65,12 @@ class MainActivity : Activity() {
     private val timeFmt = SimpleDateFormat("HH:mm", ru)
     private val dateFmt = SimpleDateFormat("EEEE, d MMMM", ru)
     private var lastWeather = 0L
+    private var weatherNow: Double? = null
+    private lateinit var content: LinearLayout
+    private var insetBottom = 0
+    private var insetTop = 0
+    private var insetLeft = 0
+    private var insetRight = 0
     private var tickCount = 0
 
     private val ticker = object : Runnable {
@@ -136,11 +142,24 @@ class MainActivity : Activity() {
         )
         root.addView(shade, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        val content = LinearLayout(this).apply {
+        content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(32), dp(24), dp(32), dp(20))
         }
         root.addView(content, FrameLayout.LayoutParams(MATCH, MATCH))
+        // Системные панели Flyme (климат снизу, статус сверху) рисуются поверх окна.
+        // Берём их размеры у системы и отодвигаем содержимое.
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            @Suppress("DEPRECATION")
+            run {
+                insetTop = insets.systemWindowInsetTop
+                insetBottom = insets.systemWindowInsetBottom
+                insetLeft = insets.systemWindowInsetLeft
+                insetRight = insets.systemWindowInsetRight
+            }
+            applyPadding()
+            insets
+        }
+        applyPadding()
 
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         content.addView(top, LinearLayout.LayoutParams(MATCH, 0, 1f))
@@ -221,7 +240,7 @@ class MainActivity : Activity() {
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         carRange = tile(row1, "Запас хода")
         carFuel = tile(row1, "Топливо")
-        carOdo = tile(row2, "Пробег")
+        carOdo = tile(row2, "В баке")
         carOutside = tile(row2, "За бортом")
         carHint = label(13f, alpha = 0.6f).apply {
             text = "Прошивка не отдаёт данные машины"
@@ -271,8 +290,10 @@ class MainActivity : Activity() {
             setPadding(0, dp(6), dp(12), dp(6))
         }
         val value = label(26f, bold = true).apply { text = "—" }
+        val caption = label(13f, alpha = 0.65f).apply { text = cap }
+        value.tag = caption
         box.addView(value)
-        box.addView(label(13f, alpha = 0.65f).apply { text = cap })
+        box.addView(caption)
         parent.addView(box, LinearLayout.LayoutParams(0, WRAP, 1f))
         return value
     }
@@ -371,6 +392,8 @@ class MainActivity : Activity() {
             "Город для погоды",
             "Доступ к названиям треков",
             "Проверить данные машины",
+            "Расход топлива (для запаса хода)",
+            "Отступ снизу под панель Flyme",
         )
         AlertDialog.Builder(this)
             .setTitle("Настройки")
@@ -389,6 +412,8 @@ class MainActivity : Activity() {
                         updateCar()
                         toast(if (car.available) "Сервис машины найден" else "Сервис машины на этой прошивке недоступен")
                     }
+                    6 -> askConsumption()
+                    7 -> askBottomGap()
                 }
             }
             .show()
@@ -520,6 +545,7 @@ class MainActivity : Activity() {
                 }
                 val (icon, desc) = Weather.describe(r.code)
                 weatherIcon.text = icon
+                weatherNow = r.temp
                 weatherTemp.text = "${r.temp.roundToInt()}°"
                 weatherDesc.text = desc
                 weatherExtra.text = "$city · ${r.min.roundToInt()}…${r.max.roundToInt()}° · ветер ${(r.wind / 3.6).roundToInt()} м/с"
@@ -535,21 +561,116 @@ class MainActivity : Activity() {
     }
 
     private fun updateCar() {
-        if (!car.available) {
-            carHint.visibility = View.VISIBLE
-            return
-        }
-        val range = car.float(CarData.RANGE_REMAINING)
-        val fuel = car.float(CarData.FUEL_LEVEL)
-        val cap = car.float(CarData.FUEL_CAPACITY)
-        val odo = car.float(CarData.ODOMETER)
+        if (!car.available) car.connect()
+        val range = car.float(CarData.RANGE_REMAINING)?.takeIf { it > 0f }
+        val fuel = car.float(CarData.FUEL_LEVEL)?.takeIf { it >= 0f }
+        val cap = car.float(CarData.FUEL_CAPACITY)?.takeIf { it > 0f }
+        val odo = car.float(CarData.ODOMETER)?.takeIf { it > 0f }
         val out = car.float(CarData.OUTSIDE_TEMP)
-        carRange.text = range?.let { "${(it / 1000f).roundToInt()} км" } ?: "—"
-        carFuel.text = if (fuel != null && cap != null && cap > 0f) "${(fuel / cap * 100f).roundToInt()}%" else "—"
-        carOdo.text = odo?.let { "${it.roundToInt()} км" } ?: "—"
-        carOutside.text = out?.let { "${it.roundToInt()}°" } ?: "—"
+
+        // Литры в баке: стандарт — миллилитры, но некоторые прошивки отдают литры.
+        val liters = fuel?.let { if (it > 200f) it / 1000f else it }
+        val capLiters = cap?.let { if (it > 200f) it / 1000f else it } ?: DEFAULT_TANK
+        val percent = liters?.let { (it / capLiters * 100f).coerceIn(0f, 100f) }
+
+        carFuel.text = percent?.let { "${it.roundToInt()}%" } ?: "—"
+
+        // Запас хода: стандарт — метры. Geely часто отдаёт километры,
+        // поэтому маленькие значения считаем километрами. Если машина молчит —
+        // считаем сами по топливу и расходу.
+        val consumption = prefs.getFloat("consumption", DEFAULT_CONSUMPTION)
+        val rangeKm = range?.let { if (it < 3000f) it else it / 1000f }
+        carRange.text = when {
+            rangeKm != null -> "${rangeKm.roundToInt()} км"
+            liters != null && consumption > 0f -> "≈${(liters / consumption * 100f).roundToInt()} км"
+            else -> "—"
+        }
+
+        // Пробег почти всегда закрыт для сторонних приложений, поэтому
+        // вместо пустого «—» показываем литры в баке.
+        val odoCaption = carOdo.tag as TextView
+        if (odo != null) {
+            val km = if (odo > 3_000_000f) odo / 1000f else odo
+            carOdo.text = "${km.roundToInt()} км"
+            odoCaption.text = "Пробег"
+        } else {
+            carOdo.text = liters?.let { "${it.roundToInt()} л" } ?: "—"
+            odoCaption.text = "В баке"
+        }
+
+        // За бортом: если датчик молчит или явно врёт (сильно расходится
+        // с погодой), берём температуру из прогноза.
+        val outCaption = carOutside.tag as TextView
+        val w = weatherNow
+        val carOk = out != null && out > -60f && out < 70f &&
+            (w == null || kotlin.math.abs(out - w) <= OUTSIDE_TOLERANCE)
+        when {
+            carOk -> {
+                carOutside.text = "${out!!.roundToInt()}°"
+                outCaption.text = "За бортом"
+            }
+            w != null -> {
+                carOutside.text = "${w.roundToInt()}°"
+                outCaption.text = "За бортом (прогноз)"
+            }
+            else -> {
+                carOutside.text = "—"
+                outCaption.text = "За бортом"
+            }
+        }
+
         carHint.visibility =
             if (range == null && fuel == null && odo == null && out == null) View.VISIBLE else View.GONE
+    }
+
+    private fun askConsumption() {
+        val input = EditText(this).apply {
+            setText(prefs.getFloat("consumption", DEFAULT_CONSUMPTION).toString())
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setSingleLine()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Средний расход, л/100 км")
+            .setView(input)
+            .setPositiveButton("OK") { _, _ ->
+                val v = input.text.toString().replace(',', '.').toFloatOrNull()
+                if (v != null && v in 2f..40f) {
+                    prefs.edit().putFloat("consumption", v).apply()
+                    updateCar()
+                } else toast("Введите число от 2 до 40")
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun askBottomGap() {
+        val values = intArrayOf(-1, 0, 60, 80, 100, 120, 140, 160)
+        val names = values.map { if (it < 0) "Авто" else "$it dp" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Отступ снизу")
+            .setItems(names) { _, w ->
+                prefs.edit().putInt("bottom_gap", values[w]).apply()
+                applyPadding()
+            }
+            .show()
+    }
+
+    /** Отступы содержимого: базовые + системные панели. */
+    private fun applyPadding() {
+        if (!::content.isInitialized) return
+        val manual = prefs.getInt("bottom_gap", -1)
+        val bottom = when {
+            manual >= 0 -> dp(manual)
+            // Flyme часто не сообщает высоту своей нижней панели — тогда берём запас.
+            insetBottom == 0 -> dp(AUTO_BOTTOM_GAP)
+            else -> insetBottom
+        }
+        content.setPadding(
+            dp(32) + insetLeft,
+            dp(24) + insetTop,
+            dp(32) + insetRight,
+            dp(16) + bottom,
+        )
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -597,6 +718,10 @@ class MainActivity : Activity() {
         private const val REQ_STORAGE = 2
         private const val REQ_CAR = 3
         private const val WEATHER_EVERY = 20 * 60_000L
+        private const val DEFAULT_CONSUMPTION = 10f   // л/100 км, Atlas 2.0T в городе
+        private const val DEFAULT_TANK = 60f          // л, если машина не сообщает объём бака
+        private const val OUTSIDE_TOLERANCE = 12.0    // °C расхождения с прогнозом
+        private const val AUTO_BOTTOM_GAP = 96        // dp под нижнюю панель Flyme
         private val CAR_PERMS = listOf(
             "android.car.permission.CAR_ENERGY",
             "android.car.permission.CAR_INFO",
